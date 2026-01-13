@@ -5,8 +5,8 @@ import { generateVideoEmbeddings } from "@mux/ai/workflows";
 
 import "../env";
 
-type Provider = "openai" | "google";
-type Strategy = "token" | "vtt";
+type Provider = "openai" | "google" | "twelvelabs";
+type Strategy = "token" | "vtt" | "video";
 
 const program = new Command();
 
@@ -15,10 +15,10 @@ program
   .description("Generate embeddings for a Mux video asset transcript")
   .argument("<asset-id>", "Mux asset ID to analyze")
   .option("-l, --language <code>", "Language code for transcription", "en")
-  .option("-p, --provider <provider>", "AI provider (openai, google)", "openai")
-  .option("-s, --strategy <type>", "Chunking strategy (token, vtt)", "token")
+  .option("-p, --provider <provider>", "AI provider (openai, google, twelvelabs)", "openai")
+  .option("-s, --strategy <type>", "Chunking strategy (token, vtt, video)", "token")
   .option("-t, --max-tokens <number>", "Maximum tokens per chunk", "500")
-  .option("-o, --overlap <number>", "Overlap between chunks (tokens for token, cues for vtt)", "100")
+  .option("-o, --overlap <number>", "Overlap between chunks (tokens for token, cues for vtt, seconds for video)", "100")
   .action(async (assetId: string, options: {
     language: string;
     maxTokens: string;
@@ -27,15 +27,21 @@ program
     strategy: string;
   }) => {
     // Validate provider
-    if (!["openai", "google"].includes(options.provider)) {
-      console.error("❌ Unsupported provider. Choose from: openai, google");
+    if (!["openai", "google", "twelvelabs"].includes(options.provider)) {
+      console.error("❌ Unsupported provider. Choose from: openai, google, twelvelabs");
       process.exit(1);
     }
 
     // Validate strategy
-    if (!["token", "vtt"].includes(options.strategy)) {
-      console.error("❌ Unsupported strategy. Choose from: token, vtt");
+    if (!["token", "vtt", "video"].includes(options.strategy)) {
+      console.error("❌ Unsupported strategy. Choose from: token, vtt, video");
       process.exit(1);
+    }
+
+    // Twelvelabs requires video strategy
+    if (options.provider === "twelvelabs" && options.strategy !== "video") {
+      console.log("Note: twelvelabs provider uses native video embeddings, switching to video strategy");
+      options.strategy = "video";
     }
 
     const strategy = options.strategy as Strategy;
@@ -57,21 +63,27 @@ program
     console.log(`🤖 Provider: ${options.provider}`);
     console.log(`📦 Strategy: ${strategy}`);
 
-    const overlapLabel = strategy === "vtt" ? "cues" : "tokens";
-    console.log(`📊 Chunking: ${maxTokens} tokens per chunk, ${overlap} ${overlapLabel} overlap\n`);
+    if (strategy === "video") {
+      console.log(`📊 Video chunking: 30 second segments with 5 second overlap\n`);
+    } else {
+      const overlapLabel = strategy === "vtt" ? "cues" : "tokens";
+      console.log(`📊 Chunking: ${maxTokens} tokens per chunk, ${overlap} ${overlapLabel} overlap\n`);
+    }
 
     try {
       const start = Date.now();
 
-      // Build chunking strategy based on type
-      const chunkingStrategy: ChunkingStrategy = strategy === "vtt" ?
-          { type: "vtt", maxTokens, overlapCues: overlap } :
-          { type: "token", maxTokens, overlap };
+      // Build chunking strategy based on type (video strategy uses defaults)
+      const chunkingStrategy: ChunkingStrategy | undefined = strategy === "video"
+        ? undefined
+        : strategy === "vtt"
+          ? { type: "vtt", maxTokens, overlapCues: overlap }
+          : { type: "token", maxTokens, overlap };
 
       const result = await generateVideoEmbeddings(assetId, {
         provider: options.provider,
         languageCode: options.language,
-        chunkingStrategy,
+        ...(chunkingStrategy ? { chunkingStrategy } : {}),
       });
 
       const duration = Date.now() - start;

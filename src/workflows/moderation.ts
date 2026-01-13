@@ -1,7 +1,11 @@
+import dedent from "dedent";
+
 import { getApiKeyFromEnv } from "@mux/ai/lib/client-factory";
 import type { ImageDownloadOptions } from "@mux/ai/lib/image-download";
 import { downloadImagesAsBase64 } from "@mux/ai/lib/image-download";
 import { getPlaybackIdForAsset } from "@mux/ai/lib/mux-assets";
+import { withRetry } from "@mux/ai/lib/retry";
+import { createTwelveLabsClient, ensureTwelveLabsVideoId } from "@mux/ai/lib/twelvelabs-provider";
 import { getMuxSigningContextFromEnv } from "@mux/ai/lib/url-signing";
 import { getThumbnailUrls } from "@mux/ai/primitives/thumbnails";
 import type { ImageSubmissionMode, MuxAIOptions } from "@mux/ai/types";
@@ -36,7 +40,7 @@ export interface ModerationResult {
 }
 
 /** Provider list accepted by `getModerationScores`. */
-export type ModerationProvider = "openai" | "hive";
+export type ModerationProvider = "openai" | "hive" | "twelvelabs";
 
 export type HiveModerationSource =
   | { kind: "url"; value: string } |
@@ -51,7 +55,7 @@ export interface HiveModerationOutput {
 
 /** Configuration accepted by `getModerationScores`. */
 export interface ModerationOptions extends MuxAIOptions {
-  /** Provider used for moderation (defaults to 'openai'). */
+  /** Provider used for moderation (defaults to 'openai'). Use 'twelvelabs' for native video understanding. */
   provider?: ModerationProvider;
   /** OpenAI moderation model identifier (defaults to 'omni-moderation-latest'). */
   model?: string;
@@ -295,9 +299,69 @@ async function requestHiveModeration(
   return processConcurrently(targets, moderate, maxConcurrent);
 }
 
+interface TwelveLabsModerationResponse {
+  sexual: number;
+  violence: number;
+}
+
+const TWELVE_LABS_MODERATION_PROMPT = dedent`
+  Analyze this video for content moderation. Evaluate the following categories and provide scores from 0.0 to 1.0:
+
+  - sexual: Any sexual content, nudity, suggestive material, or adult themes
+  - violence: Any violent content, weapons, gore, fighting, or harmful actions
+
+  Respond with valid JSON only in this exact format:
+  {"sexual": 0.0, "violence": 0.0}
+
+  Score interpretation:
+  - 0.0-0.3: No concerning content
+  - 0.3-0.7: Some concerning content present
+  - 0.7-1.0: Significant concerning content
+
+  Be thorough in your analysis. If in doubt, score higher to be safe.`;
+
+async function requestTwelveLabsModeration(
+  assetId: string,
+): Promise<TwelveLabsModerationResponse> {
+  "use step";
+
+  const videoId = await ensureTwelveLabsVideoId(assetId);
+  const client = createTwelveLabsClient();
+
+  const response = await withRetry(async () => {
+    return client.analyze({
+      videoId,
+      prompt: TWELVE_LABS_MODERATION_PROMPT,
+      temperature: 0.1, // Lower temperature for more consistent scoring
+    });
+  });
+
+  const text = response.data ?? "";
+
+  // Parse JSON response
+  let parsed: TwelveLabsModerationResponse;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // Try to extract JSON from response
+    const jsonMatch = text.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      parsed = JSON.parse(jsonMatch[0]);
+    } else {
+      throw new Error("Failed to parse Twelve Labs moderation response as JSON");
+    }
+  }
+
+  return {
+    sexual: Math.max(0, Math.min(1, parsed.sexual || 0)),
+    violence: Math.max(0, Math.min(1, parsed.violence || 0)),
+  };
+}
+
 /**
  * Moderate a Mux asset's thumbnails.
  * - provider 'openai' uses OpenAI's hosted moderation endpoint (requires OPENAI_API_KEY)
+ * - provider 'twelvelabs' uses native video understanding for full-video moderation
  */
 export async function getModerationScores(
   assetId: string,
@@ -315,7 +379,37 @@ export async function getModerationScores(
     imageDownloadOptions,
   } = options;
 
-  // Fetch asset data and playback ID from Mux via helper
+  const finalThresholds = { ...DEFAULT_THRESHOLDS, ...thresholds };
+
+  // Handle Twelve Labs provider separately (full video analysis, no thumbnails)
+  if (provider === "twelvelabs") {
+    let moderationScores: TwelveLabsModerationResponse;
+
+    try {
+      moderationScores = await requestTwelveLabsModeration(assetId);
+    } catch (error: unknown) {
+      throw new Error(
+        `Failed to moderate video with Twelve Labs: ${
+          error instanceof Error ? error.message : "Unknown error"
+        }`,
+      );
+    }
+
+    return {
+      assetId,
+      thumbnailScores: [], // Twelve Labs analyzes the full video, no per-thumbnail scores
+      maxScores: {
+        sexual: moderationScores.sexual,
+        violence: moderationScores.violence,
+      },
+      exceedsThreshold:
+        moderationScores.sexual > finalThresholds.sexual ||
+        moderationScores.violence > finalThresholds.violence,
+      thresholds: finalThresholds,
+    };
+  }
+
+  // Standard provider flow (OpenAI, Hive) - uses thumbnail-based moderation
   const { asset, playbackId, policy } = await getPlaybackIdForAsset(assetId);
   const duration = asset.duration || 0;
 
@@ -359,8 +453,6 @@ export async function getModerationScores(
   // Find highest scores across all thumbnails
   const maxSexual = Math.max(...thumbnailScores.map(s => s.sexual));
   const maxViolence = Math.max(...thumbnailScores.map(s => s.violence));
-
-  const finalThresholds = { ...DEFAULT_THRESHOLDS, ...thresholds };
 
   return {
     assetId,

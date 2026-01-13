@@ -6,6 +6,8 @@ import { getPlaybackIdForAsset } from "@mux/ai/lib/mux-assets";
 import { createLanguageModelFromConfig } from "@mux/ai/lib/providers";
 import type { ModelIdByProvider, SupportedProvider } from "@mux/ai/lib/providers";
 import { withRetry } from "@mux/ai/lib/retry";
+import { createTwelveLabsClient, indexVideoWithTwelveLabs } from "@mux/ai/lib/twelvelabs-provider";
+import type { TwelveLabsIndexOptions } from "@mux/ai/lib/twelvelabs-provider";
 import { getMuxSigningContextFromEnv } from "@mux/ai/lib/url-signing";
 import {
   extractTimestampedTranscript,
@@ -40,10 +42,12 @@ export interface ChaptersResult {
 
 /** Configuration accepted by `generateChapters`. */
 export interface ChaptersOptions extends MuxAIOptions {
-  /** AI provider used to interpret the transcript (defaults to 'openai'). */
-  provider?: SupportedProvider;
+  /** AI provider used to interpret the transcript (defaults to 'openai'). Use 'twelvelabs' for native video analysis. */
+  provider?: SupportedProvider | "twelvelabs";
   /** Provider-specific model identifier. */
   model?: ModelIdByProvider[SupportedProvider];
+  /** Twelve Labs index options (only used when provider is 'twelvelabs'). */
+  twelveLabsOptions?: TwelveLabsIndexOptions;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -85,6 +89,70 @@ async function generateChaptersWithAI({
   return response.object;
 }
 
+/**
+ * Generates chapters using Twelve Labs native video analysis.
+ */
+async function generateChaptersWithTwelveLabs({
+  videoId,
+}: {
+  videoId: string;
+}): Promise<ChaptersType> {
+  "use step";
+
+  const client = createTwelveLabsClient();
+
+  const prompt = `Analyze this video and generate chapter markers.
+
+Generate:
+- A list of chapters that segment the video into logical sections
+- Each chapter should have a start time (in seconds) and a descriptive title
+- Create 3-8 chapters depending on content length and natural breaks
+- Always start with a chapter at time 0
+- Chapter titles should be concise and descriptive`;
+
+  const response = await withRetry(() =>
+    client.analyze({
+      videoId,
+      prompt,
+      temperature: 0.2,
+      responseFormat: {
+        type: "json_schema",
+        jsonSchema: {
+          type: "object",
+          properties: {
+            chapters: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  startTime: { type: "number" },
+                  title: { type: "string" },
+                },
+                required: ["startTime", "title"],
+              },
+            },
+          },
+          required: ["chapters"],
+        },
+      },
+    }),
+  );
+
+  const responseText = response.data;
+  if (!responseText) {
+    throw new Error("No response from Twelve Labs analyze API");
+  }
+
+  try {
+    const parsed = JSON.parse(responseText);
+    return {
+      chapters: parsed.chapters || [],
+    };
+  } catch {
+    throw new Error("Failed to parse Twelve Labs response as JSON");
+  }
+}
+
 const SYSTEM_PROMPT = `Your role is to segment the following captions into chunked chapters, summarising each chapter with a title.
 
 Analyze the transcript and create logical chapter breaks based on topic changes, major transitions, or distinct sections of content. Each chapter should represent a meaningful segment of the video.
@@ -112,10 +180,54 @@ export async function generateChapters(
   options: ChaptersOptions = {},
 ): Promise<ChaptersResult> {
   "use workflow";
-  const { provider = "openai", model } = options;
+  const { provider = "openai", model, twelveLabsOptions } = options;
 
-  // Validate credentials and resolve language model
-  const config = await createWorkflowConfig({ ...options, model }, provider as SupportedProvider);
+  // Handle Twelve Labs provider separately (native video analysis)
+  if (provider === "twelvelabs") {
+    // Index video on Twelve Labs (or get existing videoId)
+    const indexResult = await indexVideoWithTwelveLabs(assetId, twelveLabsOptions);
+
+    // Generate chapters using Twelve Labs summarize API
+    let chaptersData: ChaptersType;
+    try {
+      chaptersData = await generateChaptersWithTwelveLabs({
+        videoId: indexResult.videoId,
+      });
+    } catch (error) {
+      throw new Error(
+        `Failed to generate chapters with Twelve Labs: ${error instanceof Error ? error.message : "Unknown error"}`,
+      );
+    }
+
+    if (!chaptersData || !chaptersData.chapters) {
+      throw new Error("No chapters generated from Twelve Labs response");
+    }
+
+    // Validate and sort chapters
+    const validChapters = chaptersData.chapters
+      .filter(chapter => typeof chapter.startTime === "number" && typeof chapter.title === "string")
+      .sort((a, b) => a.startTime - b.startTime);
+
+    if (validChapters.length === 0) {
+      throw new Error("No valid chapters found in Twelve Labs response");
+    }
+
+    // Ensure first chapter starts at 0
+    if (validChapters[0].startTime !== 0) {
+      validChapters[0].startTime = 0;
+    }
+
+    return {
+      assetId,
+      languageCode,
+      chapters: validChapters,
+    };
+  }
+
+  // Validate credentials and resolve language model for AI SDK providers
+  // At this point provider is guaranteed to be a SupportedProvider (not 'twelvelabs')
+  const aiSdkProvider = provider as SupportedProvider;
+  const config = await createWorkflowConfig({ ...options, model, provider: aiSdkProvider }, aiSdkProvider);
 
   // Fetch asset and caption track/transcript
   const { asset: assetData, playbackId, policy } = await getPlaybackIdForAsset(assetId);

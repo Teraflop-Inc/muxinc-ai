@@ -33,6 +33,8 @@ const EnvSchema = z.object({
 
   ELEVENLABS_API_KEY: optionalString("ElevenLabs API key for audio translation.", "ElevenLabs API key"),
   HIVE_API_KEY: optionalString("Hive Visual Moderation API key.", "Hive API key"),
+  TWELVE_LABS_API_KEY: optionalString("Twelve Labs API key for video understanding.", "Twelve Labs API key"),
+  TWELVE_LABS_INDEX_ID: optionalString("Twelve Labs index ID for video indexing.", "Twelve Labs index ID"),
 
   S3_ENDPOINT: optionalString("S3-compatible endpoint for uploads.", "S3 endpoint"),
   S3_REGION: optionalString("S3 region (defaults to 'auto' when omitted)."),

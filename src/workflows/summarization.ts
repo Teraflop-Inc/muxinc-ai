@@ -17,6 +17,8 @@ import {
 import { createLanguageModelFromConfig } from "@mux/ai/lib/providers";
 import type { ModelIdByProvider, SupportedProvider } from "@mux/ai/lib/providers";
 import { withRetry } from "@mux/ai/lib/retry";
+import { createTwelveLabsClient, indexVideoWithTwelveLabs } from "@mux/ai/lib/twelvelabs-provider";
+import type { TwelveLabsIndexOptions } from "@mux/ai/lib/twelvelabs-provider";
 import { getMuxSigningContextFromEnv } from "@mux/ai/lib/url-signing";
 import { getStoryboardUrl } from "@mux/ai/primitives/storyboards";
 import { fetchTranscriptForAsset } from "@mux/ai/primitives/transcripts";
@@ -83,8 +85,8 @@ export type SummarizationPromptOverrides = PromptOverrides<SummarizationPromptSe
 
 /** Configuration accepted by `getSummaryAndTags`. */
 export interface SummarizationOptions extends MuxAIOptions {
-  /** AI provider to run (defaults to 'openai'). */
-  provider?: SupportedProvider;
+  /** AI provider to run (defaults to 'openai'). Use 'twelvelabs' for native video analysis. */
+  provider?: SupportedProvider | "twelvelabs";
   /** Provider-specific chat model identifier. */
   model?: ModelIdByProvider[SupportedProvider];
   /** Prompt tone shim applied to the system instruction (defaults to 'neutral'). */
@@ -102,6 +104,8 @@ export interface SummarizationOptions extends MuxAIOptions {
    * Useful for customizing the AI's output for specific use cases (SEO, social media, etc.)
    */
   promptOverrides?: SummarizationPromptOverrides;
+  /** Twelve Labs index options (only used when provider is 'twelvelabs'). */
+  twelveLabsOptions?: TwelveLabsIndexOptions;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -295,6 +299,73 @@ async function analyzeStoryboard(
   };
 }
 
+/**
+ * Analyzes a video using Twelve Labs and returns structured summary data.
+ */
+async function analyzeTwelveLabsVideo({
+  videoId,
+  tone,
+}: {
+  videoId: string;
+  tone: ToneType;
+}): Promise<SummaryType> {
+  "use step";
+
+  const client = createTwelveLabsClient();
+
+  const toneInstruction = TONE_INSTRUCTIONS[tone];
+  const prompt = dedent`
+    Analyze this video and generate metadata that captures its essence.
+
+    Tone: ${toneInstruction}
+
+    Generate:
+    1. A short, compelling title (under 10 words) that immediately communicates the subject or action. Start with the primary subject, action, or topic - never begin with "A video of" or similar phrasing.
+    2. A concise description (2-4 sentences) that describes what happens in the video. Cover the main subjects, actions, setting, and any notable progression. Write in present tense.
+    3. Up to 10 specific, searchable keywords capturing subjects, actions, settings, and notable elements. Use lowercase.
+  `;
+
+  const response = await withRetry(() =>
+    client.analyze({
+      videoId,
+      prompt,
+      temperature: 0.2,
+      responseFormat: {
+        type: "json_schema",
+        jsonSchema: {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            description: { type: "string" },
+            keywords: {
+              type: "array",
+              items: { type: "string" },
+            },
+          },
+          required: ["title", "description", "keywords"],
+        },
+      },
+    }),
+  );
+
+  // Parse the response - Twelve Labs returns the data field with the generated text
+  const responseText = response.data;
+  if (!responseText) {
+    throw new Error("No response from Twelve Labs analyze API");
+  }
+
+  try {
+    const parsed = JSON.parse(responseText);
+    return {
+      title: parsed.title || "",
+      description: parsed.description || "",
+      keywords: parsed.keywords || [],
+    };
+  } catch {
+    throw new Error("Failed to parse Twelve Labs response as JSON");
+  }
+}
+
 function normalizeKeywords(keywords?: string[]): string[] {
   if (!Array.isArray(keywords) || keywords.length === 0) {
     return [];
@@ -340,6 +411,7 @@ export async function getSummaryAndTags(
     imageDownloadOptions,
     abortSignal: _abortSignal,
     promptOverrides,
+    twelveLabsOptions,
   } = options ?? {};
 
   // Validate tone parameter
@@ -349,10 +421,46 @@ export async function getSummaryAndTags(
     );
   }
 
-  // Validate credentials and resolve language model
+  // Handle Twelve Labs provider separately (native video analysis)
+  if (provider === "twelvelabs") {
+    // Index video on Twelve Labs (or get existing videoId)
+    const indexResult = await indexVideoWithTwelveLabs(assetId, twelveLabsOptions);
+
+    // Analyze video with Twelve Labs
+    let analysisResult: SummaryType;
+    try {
+      analysisResult = await analyzeTwelveLabsVideo({
+        videoId: indexResult.videoId,
+        tone,
+      });
+    } catch (error) {
+      throw new Error(
+        `Failed to analyze video with Twelve Labs: ${error instanceof Error ? error.message : "Unknown error"}`,
+      );
+    }
+
+    if (!analysisResult.title) {
+      throw new Error(`Failed to generate title for asset ${assetId}`);
+    }
+
+    if (!analysisResult.description) {
+      throw new Error(`Failed to generate description for asset ${assetId}`);
+    }
+
+    return {
+      assetId,
+      title: analysisResult.title,
+      description: analysisResult.description,
+      tags: normalizeKeywords(analysisResult.keywords),
+      storyboardUrl: "", // No storyboard used for Twelve Labs
+    };
+  }
+
+  // Validate credentials and resolve language model for AI SDK providers
+  const aiSdkProvider = provider as SupportedProvider;
   const config = await createWorkflowConfig(
-    { ...options, model },
-    provider as SupportedProvider,
+    { ...options, model, provider: aiSdkProvider },
+    aiSdkProvider,
   );
 
   // Fetch asset data from Mux and grab playback/transcript details

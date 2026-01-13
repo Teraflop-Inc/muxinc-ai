@@ -4,7 +4,7 @@ import { generateChapters } from "@mux/ai/workflows";
 
 import "../env";
 
-type Provider = "openai" | "anthropic" | "google";
+type Provider = "openai" | "anthropic" | "google" | "twelvelabs";
 
 const program = new Command();
 
@@ -13,14 +13,14 @@ program
   .description("Generate chapters for a Mux video asset")
   .argument("<asset-id>", "Mux asset ID to analyze")
   .option("-l, --language <code>", "Language code for transcription", "en")
-  .option("-p, --provider <provider>", "AI provider (openai, anthropic, google)", "openai")
+  .option("-p, --provider <provider>", "AI provider (openai, anthropic, google, twelvelabs)", "openai")
   .action(async (assetId: string, options: {
     language: string;
     provider: Provider;
   }) => {
     // Validate provider
-    if (!["openai", "anthropic", "google"].includes(options.provider)) {
-      console.error("❌ Unsupported provider. Choose from: openai, anthropic, google");
+    if (!["openai", "anthropic", "google", "twelvelabs"].includes(options.provider)) {
+      console.error("❌ Unsupported provider. Choose from: openai, anthropic, google, twelvelabs");
       process.exit(1);
     }
 

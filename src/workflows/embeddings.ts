@@ -1,10 +1,17 @@
+import Mux from "@mux/mux-node";
 import { embed } from "ai";
 
 import { getPlaybackIdForAsset } from "@mux/ai/lib/mux-assets";
 import type { EmbeddingModelIdByProvider, SupportedEmbeddingProvider } from "@mux/ai/lib/providers";
 import { createEmbeddingModelFromConfig, resolveEmbeddingModel } from "@mux/ai/lib/providers";
 import { withRetry } from "@mux/ai/lib/retry";
-import { getMuxSigningContextFromEnv } from "@mux/ai/lib/url-signing";
+import {
+  createVideoSegments,
+  generateTwelveLabsSegmentEmbedding,
+  getMp4StaticRendition,
+  waitForMp4StaticRendition,
+} from "@mux/ai/lib/twelvelabs-provider";
+import { getMuxSigningContextFromEnv, signUrl } from "@mux/ai/lib/url-signing";
 import { chunkText, chunkVTTCues } from "@mux/ai/primitives/text-chunking";
 import { fetchTranscriptForAsset, getReadyTextTracks, parseVTTCues } from "@mux/ai/primitives/transcripts";
 import type {
@@ -19,10 +26,13 @@ import type {
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** Provider options for embeddings (AI SDK providers or Twelve Labs). */
+export type EmbeddingsProvider = SupportedEmbeddingProvider | "twelvelabs";
+
 /** Configuration accepted by `generateVideoEmbeddings`. */
 export interface EmbeddingsOptions extends MuxAIOptions {
-  /** AI provider used to generate embeddings (defaults to 'openai'). */
-  provider?: SupportedEmbeddingProvider;
+  /** AI provider used to generate embeddings (defaults to 'openai'). Use 'twelvelabs' for native video embeddings. */
+  provider?: EmbeddingsProvider;
   /** Provider-specific model identifier (defaults to text-embedding-3-small for OpenAI). */
   model?: EmbeddingModelIdByProvider[SupportedEmbeddingProvider];
   /** Language code for transcript selection (defaults to first available). */
@@ -31,6 +41,10 @@ export interface EmbeddingsOptions extends MuxAIOptions {
   chunkingStrategy?: ChunkingStrategy;
   /** Maximum number of chunks to process concurrently (defaults to 5). */
   batchSize?: number;
+  /** Duration of video segments in seconds for Twelve Labs embeddings (defaults to 30). */
+  segmentDuration?: number;
+  /** Overlap between video segments in seconds for Twelve Labs embeddings (defaults to 5). */
+  segmentOverlap?: number;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -145,9 +159,111 @@ export async function generateVideoEmbeddings(
     languageCode,
     chunkingStrategy = { type: "token", maxTokens: 500, overlap: 100 } as ChunkingStrategy,
     batchSize = 5,
+    segmentDuration = 30,
+    segmentOverlap = 5,
   } = options;
 
-  const embeddingModel = resolveEmbeddingModel({ ...options, provider, model });
+  // Handle Twelve Labs provider separately (native video embeddings)
+  if (provider === "twelvelabs") {
+    // Get asset data from Mux
+    const { asset: assetData, playbackId, policy } = await getPlaybackIdForAsset(assetId);
+    const duration = assetData.duration || 0;
+
+    if (duration === 0) {
+      throw new Error("Cannot generate video embeddings: asset has no duration");
+    }
+
+    // Resolve signing context for signed playback IDs
+    const signingContext = getMuxSigningContextFromEnv();
+    if (policy === "signed" && !signingContext) {
+      throw new Error(
+        "Signed playback ID requires signing credentials. " +
+        "Provide muxSigningKey and muxPrivateKey in options or set MUX_SIGNING_KEY and MUX_PRIVATE_KEY environment variables.",
+      );
+    }
+
+    // Ensure MP4 static rendition is available
+    const resolution = "720p" as const;
+    let currentAsset = assetData;
+
+    // First check if any ready MP4 rendition exists
+    let rendition = getMp4StaticRendition(currentAsset);
+
+    if (!rendition) {
+      // No ready rendition, try to request one with specified resolution
+      currentAsset = await waitForMp4StaticRendition({
+        assetId,
+        initialAsset: currentAsset,
+        resolution,
+      });
+      rendition = getMp4StaticRendition(currentAsset);
+    }
+
+    if (!rendition?.name) {
+      throw new Error("No MP4 static rendition available for this asset");
+    }
+
+    // Build video URL (signed if needed)
+    let videoUrl = `https://stream.mux.com/${playbackId}/${rendition.name}`;
+    if (policy === "signed" && signingContext) {
+      videoUrl = await signUrl(videoUrl, playbackId, signingContext, "video");
+    }
+
+    // Create video segments
+    const segments = createVideoSegments(duration, segmentDuration, segmentOverlap);
+
+    if (segments.length === 0) {
+      throw new Error("No video segments generated");
+    }
+
+    // Generate embeddings for all segments
+    const chunkEmbeddings: ChunkEmbedding[] = [];
+    try {
+      for (let i = 0; i < segments.length; i += batchSize) {
+        const batch = segments.slice(i, i + batchSize);
+
+        const batchResults = await Promise.all(
+          batch.map(segment =>
+            generateTwelveLabsSegmentEmbedding({
+              videoUrl,
+              segment,
+            }),
+          ),
+        );
+
+        chunkEmbeddings.push(...batchResults);
+      }
+    } catch (error) {
+      throw new Error(
+        `Failed to generate video embeddings with Twelve Labs: ${error instanceof Error ? error.message : "Unknown error"}`,
+      );
+    }
+
+    if (chunkEmbeddings.length === 0) {
+      throw new Error("No embeddings generated");
+    }
+
+    // Calculate averaged embedding
+    const averagedEmbedding = averageEmbeddings(chunkEmbeddings.map(ce => ce.embedding));
+
+    return {
+      assetId,
+      chunks: chunkEmbeddings,
+      averagedEmbedding,
+      provider,
+      model: "marengo3.0",
+      metadata: {
+        totalChunks: segments.length,
+        totalTokens: 0, // Not applicable for video embeddings
+        chunkingStrategy: JSON.stringify({ type: "video", segmentDuration, segmentOverlap }),
+        embeddingDimensions: chunkEmbeddings[0].embedding.length,
+        generatedAt: new Date().toISOString(),
+      },
+    };
+  }
+
+  // Standard AI SDK provider flow (OpenAI, Google)
+  const embeddingModel = resolveEmbeddingModel({ ...options, provider: provider as SupportedEmbeddingProvider, model });
 
   // Fetch asset and playback ID
   const { asset: assetData, playbackId, policy } = await getPlaybackIdForAsset(assetId);

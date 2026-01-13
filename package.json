@@ -107,6 +107,7 @@
     "dotenv": "^17.2.2",
     "dotenv-expand": "^12.0.3",
     "p-retry": "^7.0.0",
+    "twelvelabs-js": "^1.1.0",
     "zod": "^3.25.76"
   },
   "devDependencies": {
